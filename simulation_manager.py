@@ -4,186 +4,110 @@ from settings import *
 from vehicle import Vehicle
 from road_network import RoadNetwork
 
-
 class SimulationManager:
+
     def __init__(self):
         self.road_network = RoadNetwork()
-        self.vehicles     = pygame.sprite.Group()
-        self.clock        = pygame.time.Clock()
-        self.running      = True
-
+        self.vehicles = []
+        self.clock = pygame.time.Clock()
+        self.running = True
         pygame.font.init()
         self.font_lg = pygame.font.SysFont('Arial', 22, bold=True)
         self.font_sm = pygame.font.SysFont('Arial', 15)
+        self.game_over = False
+        self.current_frame = 0
+        self.last_spawn_frame = {}
 
-        # Metrics
-        self.avg_wait_time = 0.0
-        self.game_over     = False
-
-    # ── spawning ──────────────────────────────────────────────────────────────
     def spawn_vehicles(self):
-        spawn_points = []
+        from road_network import ENTRY_EXIT_NODES
+        entry_exit_nodes = self.road_network.get_entry_exit_nodes()
+        if not entry_exit_nodes:
+            return
+        for start_id in entry_exit_nodes:
+            if random.random() > SPAWN_RATE * 5:
+                continue
+            last_spawn = self.last_spawn_frame.get(start_id, -9999)
+            if self.current_frame - last_spawn < MIN_SPAWN_INTERVAL:
+                continue
+            start_node = self.road_network.intersections[start_id]
+            clear = True
+            for v in self.vehicles:
+                dist = ((v.pos[0] - start_node.x) ** 2 + (v.pos[1] - start_node.y) ** 2) ** 0.5
+                if dist < SPAWN_CLEAR_RADIUS:
+                    clear = False
+                    break
+            if not clear:
+                continue
+            start_side = None
+            for (side, nodes) in ENTRY_EXIT_NODES.items():
+                if start_id in nodes:
+                    start_side = side
+                    break
+            opp_sides = {'north': 'south', 'south': 'north', 'east': 'west', 'west': 'east'}
+            preferred_side = opp_sides.get(start_side)
+            route = None
+            dest_id = None
+            for _ in range(5):
+                if preferred_side and random.random() < OPPOSITE_SIDE_BIAS:
+                    candidates = ENTRY_EXIT_NODES[preferred_side]
+                else:
+                    candidates = entry_exit_nodes
+                dest_id = random.choice(candidates)
+                if dest_id == start_id:
+                    continue
+                route = self.road_network.shortest_path(start_id, dest_id)
+                if route and len(route) >= 2:
+                    break
+                else:
+                    route = None
+            if not route:
+                continue
+            first_edge = self.road_network.get_edge(start_id, route[1])
+            if not first_edge:
+                continue
+            is_amb = random.random() < AMBULANCE_CHANCE
+            v = Vehicle(self.road_network, route, start_id, dest_id, is_ambulance=is_amb)
+            if v.active:
+                self.vehicles.append(v)
+                self.last_spawn_frame[start_id] = self.current_frame
 
-        # Top edge → heading South
-        for i in range(GRID_SIZE):
-            idx     = i * GRID_SIZE
-            spawn_x = self.road_network.intersections[idx].pos[0] - LANE_WIDTH // 2
-            spawn_points.append({'x': spawn_x, 'y': -50, 'dir': (0, 1)})
-
-        # Bottom edge → heading North
-        for i in range(GRID_SIZE):
-            idx     = i * GRID_SIZE + (GRID_SIZE - 1)
-            spawn_x = self.road_network.intersections[idx].pos[0] + LANE_WIDTH // 2
-            spawn_points.append({'x': spawn_x, 'y': SCREEN_HEIGHT + 50, 'dir': (0, -1)})
-
-        # Left edge → heading East
-        for j in range(GRID_SIZE):
-            idx     = j                  # i=0
-            spawn_y = self.road_network.intersections[idx].pos[1] + LANE_WIDTH // 2
-            spawn_points.append({'x': -50, 'y': spawn_y, 'dir': (1, 0)})
-
-        # Right edge → heading West
-        for j in range(GRID_SIZE):
-            idx     = (GRID_SIZE - 1) * GRID_SIZE + j
-            spawn_y = self.road_network.intersections[idx].pos[1] - LANE_WIDTH // 2
-            spawn_points.append({'x': SCREEN_WIDTH + 50, 'y': spawn_y, 'dir': (-1, 0)})
-
-        for sp in spawn_points:
-            if random.random() < SPAWN_RATE:
-                sx, sy = sp['x'], sp['y']
-                # Check spawn clear
-                if all(v.pos.distance_to((sx, sy)) >= 60 for v in self.vehicles):
-                    is_amb = random.random() < AMBULANCE_CHANCE
-                    self.vehicles.add(Vehicle(sx, sy, sp['dir'], is_amb))
-
-    # ── main update ───────────────────────────────────────────────────────────
     def update(self):
         if self.game_over:
             return
-
+        self.current_frame += 1
         self.spawn_vehicles()
-        self.road_network.update()
+        for v in self.vehicles:
+            v.update(self.vehicles)
+        self.vehicles = [v for v in self.vehicles if v.active]
 
-        # ── FIX: reset ALL ambulance flags before checking ────────────────────
-        for inter in self.road_network.intersections:
-            inter.reset_priority_flags()
-
-        # ── vehicle logic ─────────────────────────────────────────────────────
-        vehicles_list = list(self.vehicles)
-
-        for v in vehicles_list:
-            # Find nearest intersection in front of vehicle
-            nearest_inter = None
-            nearest_dist  = float('inf')
-
-            for inter in self.road_network.intersections:
-                vec_to_int = pygame.math.Vector2(inter.pos) - v.pos
-                if v.direction.dot(vec_to_int) > 0:      # must be ahead
-                    d = vec_to_int.length()
-                    if d < nearest_dist:
-                        nearest_dist  = d
-                        nearest_inter = inter
-
-            # Determine which light face this vehicle approaches
-            light_state = 'GREEN'
-            if nearest_inter and nearest_dist < BLOCK_SIZE:
-                dx, dy    = v.direction.x, v.direction.y
-                # Face name = where the vehicle is coming FROM
-                if   dy > 0.5:  light_face = 'N'   # heading south → N face
-                elif dy < -0.5: light_face = 'S'   # heading north → S face
-                elif dx > 0.5:  light_face = 'W'   # heading east  → W face
-                elif dx < -0.5: light_face = 'E'   # heading west  → E face
-                else:           light_face = 'N'
-
-                light       = nearest_inter.lights[light_face]
-                light_state = light.state
-
-                # ── FIX: only set ambulance flag when ambulance is actually here
-                if v.is_ambulance and nearest_dist < 300:
-                    light.trigger_priority_alert(True)
-
-            # Find nearest vehicle ahead in same lane
-            vehicle_ahead = None
-            closest_ahead = float('inf')
-
-            for other in vehicles_list:
-                if other is v:
-                    continue
-                # Must be same direction
-                if other.direction.dot(v.direction) < 0.99:
-                    continue
-                vec_to_other = other.pos - v.pos
-                if v.direction.dot(vec_to_other) <= 0:
-                    continue   # not ahead
-                # Same lane: lateral offset small
-                if abs(v.direction.x) > 0.5:
-                    lateral = abs(other.pos.y - v.pos.y)
-                else:
-                    lateral = abs(other.pos.x - v.pos.x)
-                if lateral > 22:
-                    continue
-                d = vec_to_other.length()
-                if d < closest_ahead and d < 200:
-                    closest_ahead = d
-                    vehicle_ahead = other
-
-            # Only apply light braking if the car hasn't yet entered the
-            # intersection box (dist > LANE_WIDTH).  Once inside, let it go.
-            if nearest_inter and LANE_WIDTH < nearest_dist < BLOCK_SIZE:
-                dist_arg = nearest_dist
-            else:
-                dist_arg = 9999   # inside box or no intersection ahead → free
-            v.move(vehicle_ahead, light_state, dist_arg)
-
-            # Cull off-screen
-            if (v.pos.x < -120 or v.pos.x > SCREEN_WIDTH  + 120 or
-                v.pos.y < -120 or v.pos.y > SCREEN_HEIGHT + 120):
-                v.kill()
-
-        # ── metrics ───────────────────────────────────────────────────────────
-        if self.vehicles:
-            self.avg_wait_time = (sum(v.waiting_time for v in self.vehicles)
-                                  / len(self.vehicles))
-
-        if self.avg_wait_time > GAME_OVER_THRESHOLD:
-            self.game_over = True
-
-    # ── drawing ───────────────────────────────────────────────────────────────
     def draw(self, surface):
-        surface.fill(ROAD_BG)
+        surface.fill((22, 22, 26))
         self.road_network.draw(surface)
-        self.vehicles.draw(surface)
+        for v in self.vehicles:
+            v.draw(surface)
+        self.road_network.draw_signals(surface)
         self._draw_hud(surface)
 
     def _draw_hud(self, surface):
-        # Slim semi-transparent bar at top
         bar = pygame.Surface((SCREEN_WIDTH, 34), pygame.SRCALPHA)
         bar.fill((0, 0, 0, 140))
         surface.blit(bar, (0, 0))
-
-        wait_col = (GREEN if self.avg_wait_time < 60
-                    else YELLOW if self.avg_wait_time < 130
-                    else RED)
-        txt = self.font_lg.render(
-            f"Avg Wait: {self.avg_wait_time:.1f}s    "
-            f"Vehicles: {len(self.vehicles)}",
-            True, wait_col
-        )
+        if self.vehicles:
+            avg_wait = sum((v.total_wait_frames for v in self.vehicles)) / len(self.vehicles) / 60.0
+        else:
+            avg_wait = 0.0
+        txt = self.font_lg.render(f'Active Vehicles: {len(self.vehicles)}    |    Avg Wait: {avg_wait:.1f}s', True, WHITE)
         surface.blit(txt, (10, 6))
-
-        if self.game_over:
-            # Dark overlay
-            overlay = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
-            overlay.fill((0, 0, 0, 160))
-            surface.blit(overlay, (0, 0))
-            msg = self.font_lg.render("GAME OVER — CONGESTION COLLAPSE", True, RED)
-            r   = msg.get_rect(center=(SCREEN_WIDTH // 2, SCREEN_HEIGHT // 2))
-            surface.blit(msg, r)
 
     def handle_input(self, event):
         if event.type == pygame.MOUSEBUTTONDOWN:
-            clicked = self.road_network.get_clicked_intersection(
-                pygame.mouse.get_pos()
-            )
-            if clicked:
-                clicked.switch_phase()
+            (mouse_x, mouse_y) = pygame.mouse.get_pos()
+            closest = None
+            closest_dist = float('inf')
+            for inter in self.road_network.intersections.values():
+                dist = ((inter.x - mouse_x) ** 2 + (inter.y - mouse_y) ** 2) ** 0.5
+                if dist < 40 and dist < closest_dist:
+                    closest = inter
+                    closest_dist = dist
+            if closest:
+                closest.switch_phase()

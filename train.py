@@ -1,392 +1,248 @@
-"""
-train.py  –  PPO Training with Live Dashboard + Terminal Logs
-=============================================================
-Run:
-    python train.py                   # train from scratch
-    python train.py --resume          # continue from checkpoint
-    python train.py --episodes 50     # quick test run
-    python train.py --no-plot         # terminal only (fastest)
-"""
-
 import argparse
 import csv
 import os
 import sys
 import time
-import threading
-import queue
-
-os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
-os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
-
 import numpy as np
+import warnings
+warnings.filterwarnings('ignore')
+os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
+os.environ.setdefault('SDL_VIDEODRIVER', 'dummy')
+os.environ.setdefault('SDL_AUDIODRIVER', 'dummy')
+os.environ.setdefault('TF_USE_LEGACY_KERAS', '1')
+os.environ.setdefault('WRAPT_DISABLE_EXTENSIONS', 'true')
+RESET = '\x1b[0m'
+BOLD = '\x1b[1m'
+GREEN = '\x1b[92m'
+YELLOW = '\x1b[93m'
+RED = '\x1b[91m'
+CYAN = '\x1b[96m'
+DIM = '\x1b[2m'
 
 def parse_args():
-    p = argparse.ArgumentParser()
-    p.add_argument("--episodes", type=int,   default=200)
-    p.add_argument("--resume",   action="store_true")
-    p.add_argument("--n-steps",  type=int,   default=512)
-    p.add_argument("--lr",       type=float, default=3e-4)
-    p.add_argument("--clip-eps", type=float, default=0.2)
-    p.add_argument("--no-plot",  action="store_true",
-                   help="Disable live dashboard (terminal logs only)")
+    p = argparse.ArgumentParser(description='TF-Agents PPO Traffic Light Controller Training')
+    p.add_argument('--episodes', type=int, default=100, help='Total number of episodes to train')
+    p.add_argument('--resume', action='store_true', help='Resume training from existing checkpoint')
+    p.add_argument('--n-steps', type=int, default=64, help='Rollout steps collected per PPO update')
+    p.add_argument('--batch-size', type=int, default=64, help='Mini-batch size for PPO gradient updates')
+    p.add_argument('--n-epochs', type=int, default=6, help='Optimization epochs per rollout update')
+    p.add_argument('--lr', type=float, default=0.0003, help='Adam learning rate')
+    p.add_argument('--clip-eps', type=float, default=0.2, help='PPO clipping epsilon')
+    p.add_argument('--gamma', type=float, default=0.99, help='Discount factor')
+    p.add_argument('--gae-lambda', type=float, default=0.95, help='GAE lambda')
+    p.add_argument('--entropy-coef', type=float, default=0.02, help='Entropy bonus coefficient')
+    p.add_argument('--value-coef', type=float, default=0.5, help='Value loss coefficient')
+    p.add_argument('--max-steps-per-episode', type=int, default=300, help='Maximum agent steps per episode (default: 300)')
+    p.add_argument('--seed', type=int, default=42, help='Random seed for environment and networks')
+    p.add_argument('--checkpoint-dir', type=str, default='models/tfagents/checkpoints', help='Directory to save/load training checkpoints')
+    p.add_argument('--policy-dir', type=str, default='models/tfagents/policy', help='Directory to export inference policy')
+    p.add_argument('--eval-only', action='store_true', help='Skip training and run evaluation on exported policy')
+    p.add_argument('--no-plot', action='store_true', help='Disable post-training plot generation')
     return p.parse_args()
 
-
-RESET  = "\033[0m";  BOLD   = "\033[1m"
-GREEN  = "\033[92m"; YELLOW = "\033[93m"
-RED    = "\033[91m"; CYAN   = "\033[96m"
-DIM    = "\033[2m"
-
-
-def term_header(total_eps, obs_size, n_ints):
+def term_header(total_eps, n_intersections, obs_size, rollout_len):
     print()
-    print(f"{BOLD}{'═'*68}{RESET}")
-    print(f"{BOLD}  PPO Traffic Simulator  –  Training{RESET}")
-    print(f"{'═'*68}")
-    print(f"  Episodes       : {CYAN}{total_eps}{RESET}  "
-          f"(each = 2000 agent-steps × 30 sim-frames = 60k frames)")
-    print(f"  Obs vector     : {CYAN}{obs_size}{RESET}  "
-          f"(4 intersections × 10 features each)")
-    print(f"  Actions/step   : {CYAN}{n_ints}{RESET}  "
-          f"(1 binary keep/switch per intersection)")
-    print(f"  Est. time/ep   : ~1–3 min on CPU")
-    print(f"{'─'*68}")
-    print(f"  {'Ep':>5}  {'Reward':>9}  {'AvgWait':>8}  "
-          f"{'Veh':>4}  {'PG Loss':>9}  {'Val Loss':>9}  {'Time':>6}  Note")
-    print(f"{'─'*68}")
+    print(f"{BOLD}{'=' * 72}{RESET}")
+    print(f'{BOLD}  TF-Agents PPO Traffic Signal System  -  Training Pipeline{RESET}')
+    print(f"{'=' * 72}")
+    print(f'  Episodes        : {CYAN}{total_eps}{RESET}')
+    print(f'  Intersections   : {CYAN}{n_intersections}{RESET} (independent binary switching)')
+    print(f'  Observation Dim : {CYAN}{obs_size}{RESET} (12 features x {n_intersections} intersections)')
+    print(f'  Rollout Length  : {CYAN}{rollout_len}{RESET} steps per update')
+    print(f"{'-' * 72}")
+    print(f"  {'Ep':>5}  {'Reward':>9}  {'AvgWait':>8}  {'Queue':>6}  {'Throughput':>10}  {'Loss':>8}  {'Time':>6}  Note")
+    print(f"{'-' * 72}")
 
-
-def term_step_debug(ep, step, reward, avg_wait, n_veh, actions):
-    act_str = " ".join(["SW" if a else "--" for a in actions])
-    print(
-        f"  {DIM}  ↳ ep{ep} step{step:>4} │ "
-        f"r={reward:>6.2f} │ wait={avg_wait:>5.1f}s │ "
-        f"veh={n_veh:>3} │ actions=[{act_str}]{RESET}"
-    )
-    sys.stdout.flush()
-
-
-def term_update_debug(update_num, pg, vl, el):
-    print(
-        f"  {DIM}  ⚙  PPO update #{update_num:<4} │ "
-        f"pg_loss={pg:.5f}  val_loss={vl:.5f}  entropy={el:.5f}{RESET}"
-    )
-    sys.stdout.flush()
-
-
-def term_row(ep, total_eps, reward, avg_w, n_veh, pg, vl, ep_time, note=""):
+def term_row(ep, reward, avg_wait, queue_len, throughput, loss, ep_time, note=''):
     r_col = GREEN if reward > 0 else RED
-    w_col = GREEN if avg_w < 50 else (YELLOW if avg_w < 150 else RED)
-    print(
-        f"  {ep:>5}  "
-        f"{r_col}{reward:>9.2f}{RESET}  "
-        f"{w_col}{avg_w:>8.2f}{RESET}  "
-        f"{n_veh:>4}  "
-        f"{DIM}{pg:>9.5f}  {vl:>9.5f}{RESET}  "
-        f"{ep_time:>5.1f}s  {note}"
-    )
+    w_col = GREEN if avg_wait < 50 else YELLOW if avg_wait < 150 else RED
+    loss_str = f'{loss:.4f}' if loss is not None else '---'
+    print(f'  {ep:>5}  {r_col}{reward:>9.2f}{RESET}  {w_col}{avg_wait:>8.2f}s{RESET} {queue_len:>6.1f}  {throughput:>10}  {DIM}{loss_str:>8}{RESET}  {ep_time:>5.1f}s  {note}')
     sys.stdout.flush()
 
+def generate_plots(csv_path: str, output_path: str):
+    if not os.path.exists(csv_path):
+        return
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    (episodes, rewards, waits, queues, throughputs, losses) = ([], [], [], [], [], [])
+    with open(csv_path, 'r') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            episodes.append(int(row['episode']))
+            rewards.append(float(row['total_reward']))
+            waits.append(float(row['avg_wait_s']))
+            queues.append(float(row['mean_queue_veh']))
+            throughputs.append(int(row['throughput_veh']))
+            losses.append(float(row['train_loss']) if row['train_loss'] != '---' else 0.0)
+    if not episodes:
+        return
+    plt.style.use('seaborn-v0_8-darkgrid' if 'seaborn-v0_8-darkgrid' in plt.style.available else 'default')
+    (fig, axes) = plt.subplots(2, 2, figsize=(14, 10))
+    fig.suptitle('TF-Agents PPO Traffic Control - Training Metrics', fontsize=15, fontweight='bold')
+    axes[0, 0].plot(episodes, rewards, color='#1f77b4', alpha=0.4, label='Raw')
+    window = min(10, len(rewards))
+    if window > 1:
+        smoothed = np.convolve(rewards, np.ones(window) / window, mode='valid')
+        axes[0, 0].plot(episodes[window - 1:], smoothed, color='#1f77b4', lw=2, label=f'Moving Avg ({window})')
+    axes[0, 0].set_title('Total Episode Reward')
+    axes[0, 0].set_xlabel('Episode')
+    axes[0, 0].set_ylabel('Reward')
+    axes[0, 0].legend()
+    axes[0, 1].plot(episodes, waits, color='#d62728', alpha=0.4, label='Raw')
+    if window > 1:
+        smoothed_w = np.convolve(waits, np.ones(window) / window, mode='valid')
+        axes[0, 1].plot(episodes[window - 1:], smoothed_w, color='#d62728', lw=2, label=f'Moving Avg ({window})')
+    axes[0, 1].set_title('Average Vehicle Wait Time (s)')
+    axes[0, 1].set_xlabel('Episode')
+    axes[0, 1].set_ylabel('Seconds')
+    axes[0, 1].legend()
+    axes[1, 0].bar(episodes, throughputs, color='#2ca02c', alpha=0.6)
+    axes[1, 0].set_title('Completed Vehicles (Throughput)')
+    axes[1, 0].set_xlabel('Episode')
+    axes[1, 0].set_ylabel('Vehicles Cleared')
+    axes[1, 1].plot(episodes, losses, color='#9467bd', lw=1.5)
+    axes[1, 1].set_title('PPO Total Loss')
+    axes[1, 1].set_xlabel('Episode')
+    axes[1, 1].set_ylabel('Loss')
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    plt.savefig(output_path, dpi=200)
+    plt.close()
+    print(f'  Plots generated -> {output_path}')
 
-def term_footer(best_reward, total_time):
-    print(f"{'─'*68}")
-    print(f"{BOLD}  Training complete!{RESET}")
-    print(f"  Best reward  : {GREEN}{best_reward:.2f}{RESET}")
-    print(f"  Total time   : {total_time/60:.1f} min")
-    print(f"  Best model   : {CYAN}models/ppo_best.pth{RESET}")
-    print(f"  Training log : {CYAN}models/train_log.csv{RESET}")
-    print(f"{'═'*68}\n")
-
-
-class LiveDashboard:
-    """
-    Receives data via a thread-safe Queue, redraws on each plt.pause() tick.
-    Training runs in a background thread; matplotlib stays on the main thread.
-    """
-    SMOOTH = 10
-
-    def __init__(self, total_episodes: int, data_queue: queue.Queue):
-        import matplotlib
-        matplotlib.use("TkAgg")
-        import matplotlib.pyplot as plt
-        import matplotlib.gridspec as gridspec
-        self.plt  = plt
-        self.q    = data_queue
-        self.done = False
-        self.total_episodes = total_episodes
-
-        # data buffers
-        self.ep=[]; self.rew=[]; self.wait=[]; self.veh=[]
-        self.pg=[]; self.vl=[]; self.el=[]; self.wt=[]
-
-        # build figure
-        plt.style.use("dark_background")
-        self.fig = plt.figure(figsize=(14, 9))
-        self.fig.patch.set_facecolor("#0e0e0e")
-        self.fig.suptitle("PPO Training Dashboard  –  Traffic Simulator",
-                           fontsize=15, fontweight="bold", color="white", y=0.98)
-
-        gs = gridspec.GridSpec(3, 3, figure=self.fig,
-                               hspace=0.52, wspace=0.38,
-                               left=0.07, right=0.97,
-                               top=0.93, bottom=0.07)
-
-        self.ax_r  = self.fig.add_subplot(gs[0, :2])
-        self.ax_w  = self.fig.add_subplot(gs[1, :2])
-        self.ax_v2 = self.fig.add_subplot(gs[2, :2])
-        self.ax_pg = self.fig.add_subplot(gs[0, 2])
-        self.ax_vl = self.fig.add_subplot(gs[1, 2])
-        self.ax_t  = self.fig.add_subplot(gs[2, 2])
-
-        self.status = self.fig.text(0.5, 0.005, "Waiting for first episode …",
-                                    ha="center", fontsize=9, color="#888888")
-
-        # Use matplotlib's animation timer – fires on main thread, no freezing
-        self._timer = self.fig.canvas.new_timer(interval=500)
-        self._timer.add_callback(self._tick)
-        self._timer.start()
-
-        plt.show(block=False)
-
-    def _tick(self):
-        updated = False
-        # drain all pending data points from the queue
-        while True:
-            try:
-                item = self.q.get_nowait()
-                if item is None:        # sentinel → training finished
-                    self.done = True
-                    self._timer.stop()
-                    self.plt.show(block=True)
-                    return
-                ep, rew, wait, veh, pg, vl, el, wt = item
-                self.ep.append(ep);  self.rew.append(rew)
-                self.wait.append(wait); self.veh.append(veh)
-                self.pg.append(pg);  self.vl.append(vl)
-                self.el.append(el);  self.wt.append(wt)
-                updated = True
-            except queue.Empty:
-                break
-
-        if updated and len(self.ep) > 0:
-            self._redraw()
-
-    def _smooth(self, d):
-        w = self.SMOOTH
-        return [np.mean(d[max(0,i-w+1):i+1]) for i in range(len(d))]
-
-    def _style(self, ax, title, ylabel):
-        ax.set_facecolor("#1a1a2e")
-        ax.set_title(title, fontsize=9, color="#ccccff", pad=4)
-        ax.set_ylabel(ylabel, fontsize=8, color="#aaaaaa")
-        ax.set_xlabel("Episode", fontsize=8, color="#aaaaaa")
-        ax.tick_params(colors="#888888", labelsize=7)
-        for sp in ax.spines.values(): sp.set_edgecolor("#333355")
-        ax.grid(True, color="#222244", linewidth=0.5, linestyle="--")
-
-    C = dict(raw="#3a7ebf", sm="#f0a500", wait="#e05c5c", swait="#ff8c8c",
-             veh="#5cb85c", pg="#bf7fbf", vl="#5bc8c8", t="#c8a45b")
-
-    def _redraw(self):
-        x = self.ep; C = self.C
-
-        # reward
-        self.ax_r.cla(); self._style(self.ax_r, "Episode Reward", "Reward")
-        self.ax_r.plot(x, self.rew, color=C["raw"], alpha=0.3, lw=0.8)
-        self.ax_r.plot(x, self._smooth(self.rew), color=C["sm"], lw=1.8,
-                       label=f"Smooth ({self.SMOOTH}ep)")
-        best_r  = max(self.rew)
-        best_ep = x[self.rew.index(best_r)]
-        self.ax_r.axhline(best_r, color="white", lw=0.6, ls=":", alpha=0.5)
-        self.ax_r.text(x[-1], best_r, f"  best={best_r:.1f} (ep{best_ep})",
-                       color="white", fontsize=7, va="bottom")
-        self.ax_r.legend(fontsize=7, loc="lower right")
-
-        # wait time
-        self.ax_w.cla(); self._style(self.ax_w, "Average Wait Time", "Seconds")
-        self.ax_w.plot(x, self.wait, color=C["wait"], alpha=0.3, lw=0.8)
-        self.ax_w.plot(x, self._smooth(self.wait), color=C["swait"], lw=1.8)
-        self.ax_w.axhline(200, color="#ff4444", lw=1.0, ls="--", alpha=0.7)
-        self.ax_w.text(x[0], 202, "  game-over (200s)", color="#ff6666", fontsize=7)
-
-        # vehicles
-        self.ax_v2.cla(); self._style(self.ax_v2, "Vehicles on Map", "Count")
-        self.ax_v2.fill_between(x, self.veh, alpha=0.25, color=C["veh"])
-        self.ax_v2.plot(x, self.veh, color=C["veh"], lw=1.0)
-
-        # pg loss
-        self.ax_pg.cla(); self._style(self.ax_pg, "Policy Gradient Loss", "Loss")
-        self.ax_pg.plot(x, self.pg, color=C["pg"], lw=0.8, alpha=0.5)
-        self.ax_pg.plot(x, self._smooth(self.pg), color=C["pg"], lw=1.8)
-
-        # value loss
-        self.ax_vl.cla(); self._style(self.ax_vl, "Value Loss", "Loss")
-        self.ax_vl.plot(x, self.vl, color=C["vl"], lw=0.8, alpha=0.5)
-        self.ax_vl.plot(x, self._smooth(self.vl), color=C["vl"], lw=1.8)
-
-        # time per episode
-        self.ax_t.cla()
-        avg_t  = np.mean(self.wt)
-        remain = max(0, (self.total_episodes - x[-1]) * avg_t)
-        eta    = f"{remain/60:.1f}min" if remain > 60 else f"{remain:.0f}s"
-        self._style(self.ax_t, f"Time/Episode  (ETA≈{eta})", "Seconds")
-        self.ax_t.bar(x, self.wt, color=C["t"], alpha=0.6, width=0.8)
-
-        self.status.set_text(
-            f"Ep {x[-1]}/{self.total_episodes}  │  "
-            f"Reward: {self.rew[-1]:.1f}  │  "
-            f"AvgWait: {self.wait[-1]:.2f}s  │  "
-            f"Vehicles: {self.veh[-1]}  │  "
-            f"{time.strftime('%H:%M:%S')}"
-        )
-
-        self.fig.canvas.draw_idle()
-
-
-def run_training(args, data_queue):
-    from traffic_env import TrafficEnv
-    from ppo_agent   import PPOAgent
-
-    env = TrafficEnv(headless=True)
-
-    agent = PPOAgent(
-        obs_size        = env.obs_size,
-        n_intersections = env.n_intersections,
-        lr              = args.lr,
-        n_steps         = args.n_steps,
-        clip_eps        = args.clip_eps,
-        n_epochs        = 6,
-        batch_size      = 64,
-        gamma           = 0.99,
-        gae_lambda      = 0.95,
-        entropy_coef    = 0.02,
-        value_coef      = 0.5,
-    )
-
-    if args.resume and os.path.exists("models/ppo_latest.pth"):
-        agent.load("models/ppo_latest.pth")
-    elif os.path.exists("models/ppo_best.pth"):
-        agent.load("models/ppo_best.pth")
-
-    term_header(args.episodes, env.obs_size, env.n_intersections)
-
-    log_file = open("models/train_log.csv", "w", newline="")
-    log_csv  = csv.writer(log_file)
-    log_csv.writerow(["episode","total_reward","avg_wait","n_vehicles",
-                      "pg_loss","v_loss","ent_loss","wall_time_s"])
-
-    best_reward  = -float("inf")
-    update_count = 0
-    t0_total     = time.time()
-
-    start_ep = getattr(agent, 'current_episode', 0) + 1
-    if start_ep > 1:
-        print(f"  Resuming from episode {start_ep} (of {args.episodes})")
-
-    for ep in range(start_ep, args.episodes + 1):
-        obs       = env.reset()
+def evaluate_policy(agent_wrapper, tf_env, eval_episodes: int=5):
+    print(f'\n{BOLD}Running Evaluation ({eval_episodes} episodes)...{RESET}')
+    (eval_rewards, eval_waits, eval_throughputs) = ([], [], [])
+    for ep in range(1, eval_episodes + 1):
+        time_step = tf_env.reset()
         ep_reward = 0.0
-        step      = 0
-        last_m    = {}
-        t0_ep     = time.time()
-
-        while True:
-            action, log_prob, value = agent.select_action(obs)
-            next_obs, reward, done, info = env.step(action)
-
-            agent.store(obs, action, reward, done, log_prob, value)
-            ep_reward += reward
-            obs        = next_obs
-            step      += 1
-
-            # debug line every 200 steps
-            if step % 200 == 0:
-                term_step_debug(ep, step, reward,
-                                info["avg_wait"], info["n_vehicles"], action)
-
-            if agent.buffer.is_full:
-                last_m        = agent.update(obs)
-                update_count += 1
-                term_update_debug(update_count,
-                                  last_m["pg_loss"],
-                                  last_m["v_loss"],
-                                  last_m["ent_loss"])
-
-            if done:
-                if agent.buffer._ptr > 0:
-                    last_m        = agent.update(obs)
-                    update_count += 1
-                break
-
-        ep_time = time.time() - t0_ep
-        avg_w   = info["avg_wait"]
-        pg      = last_m.get("pg_loss",  0.0)
-        vl      = last_m.get("v_loss",   0.0)
-        el      = last_m.get("ent_loss", 0.0)
-
-        note = ""
-        agent.current_episode = ep
-        agent.save("models/ppo_latest.pth")
-        if ep_reward > best_reward:
-            best_reward = ep_reward
-            agent.save("models/ppo_best.pth")
-            note = f"{GREEN}★ new best{RESET}"
-        if env.sim.game_over:
-            note = f"{RED}✗ GAME OVER{RESET}"
-
-        term_row(ep, args.episodes, ep_reward, avg_w,
-                 info["n_vehicles"], pg, vl, ep_time, note)
-
-        log_csv.writerow([ep, f"{ep_reward:.4f}", f"{avg_w:.4f}",
-                          info["n_vehicles"], f"{pg:.6f}", f"{vl:.6f}",
-                          f"{el:.6f}", f"{ep_time:.2f}"])
-        log_file.flush()
-
-
-        if data_queue is not None:
-            data_queue.put((ep, ep_reward, avg_w,
-                            info["n_vehicles"], pg, vl, el, ep_time))
-
-    log_file.close()
-    term_footer(best_reward, time.time() - t0_total)
-
-    # signal dashboard that training is done
-    if data_queue is not None:
-        data_queue.put(None)
-
+        while not time_step.is_last():
+            action = agent_wrapper.select_action(time_step, greedy=True)
+            time_step = tf_env.step(action)
+            ep_reward += float(time_step.reward.numpy()[0])
+        metrics = tf_env.pyenv.envs[0].get_episode_metrics()
+        eval_rewards.append(ep_reward)
+        eval_waits.append(metrics['mean_wait_s'])
+        eval_throughputs.append(metrics['throughput_veh'])
+        print(f"  Eval Ep {ep}: Reward={ep_reward:.2f}, Mean Wait={metrics['mean_wait_s']:.2f}s, Throughput={metrics['throughput_veh']}")
+    print(f'{BOLD}Evaluation Summary:{RESET}')
+    print(f'  Mean Reward    : {np.mean(eval_rewards):.2f} +/- {np.std(eval_rewards):.2f}')
+    print(f'  Mean Wait Time : {np.mean(eval_waits):.2f}s +/- {np.std(eval_waits):.2f}s')
+    print(f'  Mean Throughput: {np.mean(eval_throughputs):.1f} +/- {np.std(eval_throughputs):.1f} vehicles')
 
 def main():
     args = parse_args()
-    os.makedirs("models", exist_ok=True)
-
-    if args.no_plot:
-        # simple case: just run training on main thread
-        run_training(args, data_queue=None)
-        return
-
-    # ── with dashboard: training on bg thread, matplotlib on main thread ──────
-    data_queue = queue.Queue()
-
-    train_thread = threading.Thread(
-        target=run_training, args=(args, data_queue), daemon=True
-    )
-
+    os.makedirs('models/tfagents/checkpoints', exist_ok=True)
+    os.makedirs('models/tfagents/policy', exist_ok=True)
+    os.makedirs('models/tfagents/evaluation', exist_ok=True)
+    import random
+    random.seed(args.seed)
+    np.random.seed(args.seed)
     try:
-        dashboard = LiveDashboard(args.episodes, data_queue)
-        train_thread.start()
+        import tensorflow as tf
+        from tf_agents.environments import tf_py_environment
+        from tf_agents.replay_buffers import tf_uniform_replay_buffer
+        from tf_agents.drivers import dynamic_step_driver
+        from tf_agents.utils import common
+        from tf_traffic_env import TFTrafficEnv
+        from tf_ppo_agent import TFTrafficPPOAgent
+    except ImportError as e:
+        print(f'\n{RED}[Error] Could not import TF-Agents or TensorFlow: {e}{RESET}')
+        print('Please activate your conda environment with TF-Agents installed:')
+        print('    conda env create -f environment.yml')
+        print('    conda activate tfagents-traffic\n')
+        sys.exit(1)
+    tf.random.set_seed(args.seed)
+    raw_env = TFTrafficEnv(headless=True, max_steps=args.max_steps_per_episode, seed=args.seed)
+    tf_env = tf_py_environment.TFPyEnvironment(raw_env)
+    agent_wrapper = TFTrafficPPOAgent(time_step_spec=tf_env.time_step_spec(), action_spec=tf_env.action_spec(), learning_rate=args.lr, gamma=args.gamma, gae_lambda=args.gae_lambda, clip_eps=args.clip_eps, entropy_coef=args.entropy_coef, value_coef=args.value_coef, n_epochs=args.n_epochs, checkpoint_dir=args.checkpoint_dir, policy_dir=args.policy_dir)
+    if args.resume:
+        agent_wrapper.restore_checkpoint()
+    if args.eval_only:
+        evaluate_policy(agent_wrapper, tf_env, eval_episodes=5)
+        return
+    replay_buffer = tf_uniform_replay_buffer.TFUniformReplayBuffer(data_spec=agent_wrapper.agent.collect_data_spec, batch_size=tf_env.batch_size, max_length=args.n_steps + 50)
+    collect_driver = dynamic_step_driver.DynamicStepDriver(env=tf_env, policy=agent_wrapper.collect_policy, observers=[replay_buffer.add_batch], num_steps=args.n_steps)
+    train_step = common.function(agent_wrapper.agent.train)
+    term_header(args.episodes, raw_env.n_intersections, raw_env.obs_size, args.n_steps)
+    log_path = 'models/tfagents/train_log.csv'
+    start_ep = 1
+    best_reward = -float('inf')
+    if args.resume and os.path.exists(log_path):
+        try:
+            with open(log_path, 'r') as f:
+                rows = list(csv.DictReader(f))
+                if rows:
+                    start_ep = int(rows[-1]['episode']) + 1
+                    best_reward = max(float(r['total_reward']) for r in rows)
+        except Exception:
+            pass
 
-        # matplotlib event loop stays here on the main thread
-        while not dashboard.done:
-            dashboard.plt.pause(0.5)
+    file_mode = 'a' if args.resume and os.path.exists(log_path) else 'w'
+    log_file = open(log_path, file_mode, newline='')
+    log_csv = csv.writer(log_file)
+    if file_mode == 'w':
+        log_csv.writerow(['episode', 'total_reward', 'avg_wait_s', 'mean_queue_veh', 'throughput_veh', 'ambulance_wait_s', 'train_loss', 'ep_time_s'])
 
-        train_thread.join(timeout=10)
-
-    except Exception as e:
-        print(f"\n{YELLOW}[dashboard] Failed to open: {e}{RESET}")
-        print(f"{YELLOW}Falling back to terminal-only mode.{RESET}\n")
-        run_training(args, data_queue=None)
-
-
-if __name__ == "__main__":
+    t0_all = time.time()
+    try:
+        for ep in range(start_ep, start_ep + args.episodes):
+            t0_ep = time.time()
+            time_step = tf_env.reset()
+            ep_reward = 0.0
+            step_in_ep = 0
+            latest_loss = None
+            while step_in_ep < args.max_steps_per_episode:
+                (time_step, _) = collect_driver.run(time_step=time_step)
+                trajectories = replay_buffer.gather_all()
+                loss_info = train_step(trajectories)
+                replay_buffer.clear()
+                if loss_info is not None and hasattr(loss_info, 'loss'):
+                    latest_loss = float(loss_info.loss.numpy())
+                step_in_ep += args.n_steps
+                loss_str = f'{latest_loss:.4f}' if latest_loss is not None else '---'
+                sys.stdout.write(f'\r  -> Ep {ep:>3} | Step {step_in_ep:>4}/{args.max_steps_per_episode} | Loss: {loss_str} ')
+                sys.stdout.flush()
+                if raw_env.sim.game_over:
+                    break
+            sys.stdout.write('\r' + ' ' * 60 + '\r')
+            ep_time = time.time() - t0_ep
+            metrics = raw_env.get_episode_metrics()
+            ep_reward = metrics['total_reward']
+            avg_wait = metrics['mean_wait_s']
+            mean_queue = metrics['mean_queue_veh']
+            throughput = metrics['throughput_veh']
+            note = ''
+            agent_wrapper.save_checkpoint()
+            if ep_reward > best_reward:
+                best_reward = ep_reward
+                agent_wrapper.export_policy()
+                note = f'{GREEN}* best{RESET}'
+            if metrics['game_over']:
+                note = f'{RED}[GAME OVER]{RESET}'
+            term_row(ep, ep_reward, avg_wait, mean_queue, throughput, latest_loss, ep_time, note)
+            loss_cell = f'{latest_loss:.6f}' if latest_loss is not None else '---'
+            log_csv.writerow([ep, f'{ep_reward:.4f}', f'{avg_wait:.4f}', f'{mean_queue:.2f}', throughput, f"{metrics['ambulance_wait_s']:.2f}", loss_cell, f'{ep_time:.2f}'])
+            log_file.flush()
+    except KeyboardInterrupt:
+        print(f'\n{YELLOW}[Training Interrupted by User]{RESET}')
+        agent_wrapper.save_checkpoint()
+        agent_wrapper.export_policy()
+        print(f'{GREEN}Successfully saved latest checkpoint and exported policy!{RESET}')
+    finally:
+        log_file.close()
+    total_duration = time.time() - t0_all
+    print(f"{'-' * 72}")
+    print(f'{BOLD}  Training Session Ended{RESET}')
+    print(f'  Best Cumulative Reward : {GREEN}{best_reward:.2f}{RESET}')
+    print(f'  Total Duration         : {total_duration / 60:.2f} min')
+    print(f'  Checkpoints Directory  : {CYAN}{args.checkpoint_dir}{RESET}')
+    print(f'  Exported Policy        : {CYAN}{args.policy_dir}{RESET}')
+    print(f'  Training Log CSV       : {CYAN}{log_path}{RESET}')
+    print(f"{'=' * 72}\n")
+    if not args.no_plot:
+        generate_plots(log_path, 'models/tfagents/evaluation/training_curves.png')
+if __name__ == '__main__':
     main()

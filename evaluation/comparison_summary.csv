@@ -1,0 +1,3 @@
+controller,mean_wait_s,std_wait_s,mean_throughput,std_throughput,mean_queue_veh,std_queue_veh,mean_reward,std_reward
+Fixed-Time Controller,6.125105742280161,0.0,4.0,0.0,28.34,0.0,-14.712764355700408,0.0
+Proposed TF-Agents PPO,2.2033138561059173,0.0,34.0,0.0,18.96,0.0,-3.708284640264794,0.0
